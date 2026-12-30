@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { helixPoint, ribbonWidth } from './TreeParticles.js';
+import { auspiciousRibbonPoint, auspiciousRibbonWidth } from './sheepGeometry.js';
 
 const RIBBON_VS = /* glsl */ `
 uniform float u_time;
@@ -13,7 +13,7 @@ out float v_facing;
 
 void main() {
   vec3 p = position;
-  float a = u_time * 0.065;
+  float a = u_time * 0.08;
   float c = cos(a);
   float s = sin(a);
   p.xz = mat2(c, -s, s, c) * p.xz;
@@ -49,28 +49,28 @@ void main() {
   float reveal = 1.0 - smoothstep(ribbonFront - 0.06, ribbonFront + 0.01, v_progress);
   if (reveal <= 0.001) discard;
 
-  float center = pow(max(0.0, 1.0 - abs(v_edge)), 0.80);
-  float shimmer = 0.84 + 0.16 * sin(v_progress * 200.0 - u_time * 1.6);
-  float envelope = smoothstep(0.0, 0.018, v_progress) * (1.0 - smoothstep(0.97, 1.0, v_progress));
-  float depth = 0.48 + 0.52 * smoothstep(-0.65, 0.65, v_facing);
+  float center = pow(max(0.0, 1.0 - abs(v_edge)), 0.85);
+  float shimmer = 0.85 + 0.15 * sin(v_progress * 160.0 - u_time * 1.5);
+  float envelope = smoothstep(0.0, 0.05, v_progress) * (1.0 - smoothstep(0.95, 1.0, v_progress));
+  float depth = 0.50 + 0.50 * smoothstep(-0.65, 0.65, v_facing);
 
-  float leadGlow = exp(-pow((v_progress - ribbonFront) * 18.0, 2.0)) * (1.0 - smoothstep(0.74, 0.86, u_intro));
+  float leadGlow = exp(-pow((v_progress - ribbonFront) * 16.0, 2.0)) * (1.0 - smoothstep(0.74, 0.86, u_intro));
 
-  float c1 = fract(u_time * 0.155);
-  float c2 = fract(u_time * 0.155 + 0.5);
+  float c1 = fract(u_time * 0.145);
+  float c2 = fract(u_time * 0.145 + 0.5);
   float d1 = v_progress - c1;
   if (d1 > 0.5) d1 -= 1.0; else if (d1 < -0.5) d1 += 1.0;
-  float comet1 = exp(-pow(d1 * (d1 > 0.0 ? 34.0 : 11.5), 2.0));
+  float comet1 = exp(-pow(d1 * (d1 > 0.0 ? 32.0 : 11.0), 2.0));
 
   float d2 = v_progress - c2;
   if (d2 > 0.5) d2 -= 1.0; else if (d2 < -0.5) d2 += 1.0;
-  float comet2 = exp(-pow(d2 * (d2 > 0.0 ? 34.0 : 11.5), 2.0)) * 0.72;
+  float comet2 = exp(-pow(d2 * (d2 > 0.0 ? 32.0 : 11.0), 2.0)) * 0.70;
 
   float comet = (comet1 + comet2) * smoothstep(0.85, 1.0, u_intro) * fadeScatter * envelope;
 
-  float intensity = 0.048 * center * shimmer * envelope * fadeScatter * reveal;
+  float intensity = 0.044 * center * shimmer * envelope * fadeScatter * reveal;
   vec3 col = u_ribbonColor * depth * intensity
-           + u_ribbonColor * leadGlow * center * 0.18
+           + u_ribbonColor * leadGlow * center * 0.16
            + (u_ribbonColor * 0.16 + vec3(0.08, 0.07, 0.05)) * comet * center * depth;
 
   fragColor = vec4(col, intensity + leadGlow * 0.08 + comet * center * 0.06);
@@ -104,7 +104,7 @@ export class RibbonMesh {
   }
 
   _buildGeometry() {
-    const samples = 900;
+    const samples = 640;
     const positions = [];
     const edges = [];
     const progresses = [];
@@ -112,16 +112,15 @@ export class RibbonMesh {
 
     for (let track = 0; track < 2; track++) {
       const offset = positions.length / 3;
-      const shift = track * Math.PI;
       for (let i = 0; i < samples; i++) {
         const t = i / (samples - 1);
-        const [r0, a0, y0] = helixPoint(t, shift);
-        const w = ribbonWidth(t) * (track === 0 ? 1.05 : 0.72);
+        const [r0, a0, y0] = auspiciousRibbonPoint(t, track);
+        const w = auspiciousRibbonWidth(t) * (track === 0 ? 1.0 : 0.78);
         const cosA = Math.cos(a0);
         const sinA = Math.sin(a0);
 
         for (const side of [-1, 1]) {
-          const r = r0 - side * w * 0.36;
+          const r = r0 - side * w * 0.34;
           const y = y0 + side * w;
           positions.push(r * cosA, y, r * sinA);
           edges.push(side);

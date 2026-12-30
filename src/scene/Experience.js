@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { THEMES, QUALITY_PRESETS } from '../config/themes.js';
-import { TreeParticles } from './TreeParticles.js';
+import { SheepParticles } from './SheepParticles.js';
+import { SHEEP_CENTER_Y, SHEEP_CROWN_Y } from './sheepGeometry.js';
+import { sampleCameraChoreography, CAMERA_MODE_IDS } from './CameraChoreography.js';
 import { RibbonMesh } from './RibbonMesh.js';
 import { SparkBurst } from './SparkBurst.js';
 import { ShootingStar } from './ShootingStar.js';
@@ -10,6 +12,21 @@ import { canvasPoint, isLandscapeRotated } from '../ui/MobileLandscape.js';
 
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const FIREWORK_COUNTDOWN_END = 3.46;
+
+function detectSoftwareWebGL() {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
+}
 
 const QUAD_VS = /* glsl */ `
 varying vec2 vUv;
@@ -61,18 +78,18 @@ void main() {
   vec3 hdr = texture2D(u_scene, vUv).rgb
            + texture2D(u_bloom, vUv).rgb * u_bloomStrength;
   vec3 color = vec3(1.0) - exp(-max(hdr, vec3(0.0)) * u_exposure);
-  color = pow(color, vec3(1.04));
+  color = pow(color, vec3(1.02));
 
   vec2 uv = (vUv - 0.5) * vec2(u_aspect, 1.0);
-  vec3 sky = u_skyBase + u_skyGlow * exp(-dot(uv, uv) * 1.3);
+  vec3 sky = u_skyBase + u_skyGlow * exp(-dot(uv, uv) * 1.18);
   vec2 floorCloud = uv - vec2(0.0, -0.34);
-  float haze = exp(-((floorCloud.x * floorCloud.x) / 0.21 + (floorCloud.y * floorCloud.y) / 0.045));
+  float haze = exp(-((floorCloud.x * floorCloud.x) / 0.24 + (floorCloud.y * floorCloud.y) / 0.055));
   sky += u_floorHaze * haze;
 
-  float vig = 1.0 - 0.24 * smoothstep(0.28, 1.32, length(uv));
+  float vig = 1.0 - 0.20 * smoothstep(0.32, 1.35, length(uv));
   vec3 finalCol = (color + sky) * vig;
   float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + fract(u_time * 13.7) * 64.0, vec2(0.06711056, 0.00583715))));
-  finalCol += (ign - 0.5) * (1.35 / 255.0);
+  finalCol += (ign - 0.5) * (1.25 / 255.0);
   gl_FragColor = vec4(max(finalCol, vec3(0.0)), 1.0);
 }
 `;
@@ -92,15 +109,19 @@ export class Experience {
     this.onFocusChange = options.onFocusChange || (() => {});
     this.onReticleUpdate = options.onReticleUpdate || (() => {});
     this.onPhotoFireworksChange = options.onPhotoFireworksChange || (() => {});
-    this.playFireworksWithoutPhotos = options.playFireworksWithoutPhotos || (complete => complete());
+    this.onCameraModeChange = options.onCameraModeChange || (() => {});
+    this.playFireworksWithoutPhotos = options.playFireworksWithoutPhotos || ((complete) => complete());
     this.onFireworkSound = options.onFireworkSound || (() => {});
+
+    this.isSoftwareGl = detectSoftwareWebGL();
+    this.autostart = new URLSearchParams(window.location.search).get('autostart') === '1';
 
     this.mobile =
       window.matchMedia('(pointer: coarse)').matches ||
       Math.min(window.innerWidth, window.innerHeight) < 650;
 
     this.quality = 'medium';
-    this.themeId = 'classicEmerald';
+    this.themeId = 'imperialBlueGold';
     this.targetTheme = THEMES[this.themeId];
 
     this.lerpState = {
@@ -113,8 +134,8 @@ export class Experience {
       ribbonColor: new THREE.Vector3(...this.targetTheme.ribbonColor),
     };
 
-    this.mode = 'TREE';
-    this.modeBeforeFocus = 'TREE';
+    this.mode = 'SHEEP';
+    this.modeBeforeFocus = 'SHEEP';
     this.focusedPhotoId = null;
     this.hoveredPhotoId = null;
     this.photoFocusFromPinch = false;
@@ -126,34 +147,35 @@ export class Experience {
     this.countdownElapsed = null;
     this.fireworkCountdown = false;
     this.autoRotate = true;
+    this.cameraMode = 'cinematic';
+    this.cameraElapsed = 0;
+    this.manualOverride = false;
 
-    this.introDuration = 3.6;
-    this.introElapsed = 0;
-    this.introProgress = 0;
-    this.introStarBurstDone = false;
-    this.introUiRevealed = false;
-    this.introCompleted = false;
+    this.introDuration = 3.2;
+    this.introElapsed = this.autostart ? this.introDuration : 0;
+    this.introProgress = this.autostart ? 1 : 0;
+    this.introStarBurstDone = this.autostart;
+    this.introUiRevealed = this.autostart;
+    this.introCompleted = this.autostart;
 
-    const baseDist = this._defaultDistance();
-    this.yaw = -Math.PI * 0.85;
-    this.pitch = 0.20;
-    this.distance = baseDist * 1.22;
-    this.targetYaw = -Math.PI / 2;
-    this.targetPitch = 0.36;
-    this.targetDistance = baseDist;
+    const initialPose = sampleCameraChoreography(this.cameraMode, 0, { portrait: this._isPortraitPhone() });
+    this.yaw = this.autostart ? initialPose.yaw : Math.PI * 0.12;
+    this.pitch = this.autostart ? initialPose.pitch : 0.12;
+    this.distance = this.autostart ? initialPose.distance : initialPose.distance * 1.18;
+    this.lookTargetY = initialPose.targetY;
+    this.targetYaw = initialPose.yaw;
+    this.targetPitch = initialPose.pitch;
+    this.targetDistance = initialPose.distance;
+    this.targetLookY = initialPose.targetY;
     this.lastPortrait = this._isPortraitPhone();
 
     this.elapsed = 0;
     this.lastTs = 0;
     this.active = true;
     this.rafId = 0;
+    this.timerId = 0;
     this.renderW = 0;
     this.renderH = 0;
-
-    // FPS 统计
-    this.fpsFrames = 0;
-    this.fpsWindowStart = performance.now();
-    this.currentFps = 0;
 
     this.dragging = new Map();
     this.lastPinchDist = 0;
@@ -165,7 +187,7 @@ export class Experience {
     this._handMovingY = false;
 
     this._tmpVec = new THREE.Vector3();
-    this._crownVec = new THREE.Vector3(0, 9.93, 0);
+    this._crownVec = new THREE.Vector3(0, SHEEP_CROWN_Y, 0.45);
     this._raycaster = new THREE.Raycaster();
     this._ndc = new THREE.Vector2();
     this._hitPlane = new THREE.Plane();
@@ -178,7 +200,18 @@ export class Experience {
     this._bindEvents();
     this.setQuality(this.quality);
     this._resize();
+    this._syncBodyData();
+    if (this.autostart) {
+      this.onIntroReveal();
+    }
     this._startLoop();
+  }
+
+  _syncBodyData() {
+    document.body.dataset.mode = this.mode;
+    document.body.dataset.cameraMode = this.cameraMode;
+    document.body.dataset.theme = this.themeId;
+    document.body.dataset.fireworks = this.photoFireworks?.playing ? 'playing' : 'idle';
   }
 
   _isPortraitPhone() {
@@ -186,7 +219,7 @@ export class Experience {
   }
 
   _defaultDistance() {
-    return this._isPortraitPhone() ? 22.0 : 23.0;
+    return this._isPortraitPhone() ? 21.5 : 18.6;
   }
 
   _initRenderer() {
@@ -209,29 +242,36 @@ export class Experience {
   _initScene() {
     this.scene = new THREE.Scene();
     this.photoScene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(47, 1, 0.1, 180);
+    this.camera = new THREE.PerspectiveCamera(46, 1, 0.1, 180);
 
-    this.treeParticles = new TreeParticles(this.targetTheme);
+    this.sheepParticles = new SheepParticles(this.targetTheme);
+    // 兼容别称
+    this.treeParticles = this.sheepParticles;
     this.ribbonMesh = new RibbonMesh(this.targetTheme);
     this.sparkBurst = new SparkBurst();
-    this.shootingStars = [1.5, 4, 6.5].map((delay) => new ShootingStar(delay));
+    this.shootingStars = [1.8, 4.8, 7.6].map((delay) => new ShootingStar(delay));
     this.photoWall = new PhotoWall(this.renderer);
-    this.photoFireworks = new PhotoFireworks((playing, failed, completion) => {
-      if (completion) {
-        // 照片烟花期间树体已隐藏，结束时直接展示散开的粒子。
-        if (completion.hadPhotos) this.scatterFactor = 1;
-        this.setMode('SCATTER');
-      } else if (!playing && this.fireworkCountdown) {
-        this.cancelCountdown();
-      }
-      this.onPhotoFireworksChange(playing, failed);
-    }, undefined, this.playFireworksWithoutPhotos, this.onFireworkSound);
+    this.photoFireworks = new PhotoFireworks(
+      (playing, failed, completion) => {
+        if (completion) {
+          if (completion.hadPhotos) this.scatterFactor = 1;
+          this.setMode(completion.hadPhotos ? 'SCATTER' : 'SHEEP');
+        } else if (!playing && this.fireworkCountdown) {
+          this.cancelCountdown();
+        }
+        this._syncBodyData();
+        this.onPhotoFireworksChange(playing, failed);
+      },
+      undefined,
+      this.playFireworksWithoutPhotos,
+      this.onFireworkSound
+    );
 
-    this.scene.add(this.treeParticles.group);
+    this.scene.add(this.sheepParticles.group);
     this.scene.add(this.ribbonMesh.mesh);
     this.scene.add(this.sparkBurst.points);
     this.scene.add(...this.shootingStars.map((star) => star.mesh));
-    this.photoScene.add(this.treeParticles.starDepthPoints);
+    this.photoScene.add(this.sheepParticles.starDepthPoints);
     this.photoScene.add(this.photoWall.group);
   }
 
@@ -242,7 +282,7 @@ export class Experience {
     this.extractMat = new THREE.ShaderMaterial({
       uniforms: {
         u_scene: { value: null },
-        u_threshold: { value: 0.56 },
+        u_threshold: { value: 0.54 },
       },
       vertexShader: QUAD_VS,
       fragmentShader: EXTRACT_FS,
@@ -265,8 +305,8 @@ export class Experience {
       uniforms: {
         u_scene: { value: null },
         u_bloom: { value: null },
-        u_bloomStrength: { value: 0.44 },
-        u_exposure: { value: 0.92 },
+        u_bloomStrength: { value: this.isSoftwareGl ? 0.0 : 0.36 },
+        u_exposure: { value: 1.08 },
         u_aspect: { value: 1.0 },
         u_skyBase: { value: new THREE.Vector3(...this.targetTheme.skyBase) },
         u_skyGlow: { value: new THREE.Vector3(...this.targetTheme.skyGlow) },
@@ -308,22 +348,28 @@ export class Experience {
 
     const gl = this.renderer.getContext();
     const supportsHalf =
+      !this.isSoftwareGl &&
       this.renderer.capabilities.isWebGL2 &&
       Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
 
     this.mainTarget = this._makeRenderTarget(w, h, supportsHalf);
-    this.bloomA = this._makeRenderTarget(Math.max(1, w >> 2), Math.max(1, h >> 2), supportsHalf);
-    this.bloomB = this._makeRenderTarget(Math.max(1, w >> 2), Math.max(1, h >> 2), supportsHalf);
-    this.bloomReady = true;
+    if (this.isSoftwareGl) {
+      this.bloomA = null;
+      this.bloomB = null;
+      this.bloomReady = false;
+    } else {
+      this.bloomA = this._makeRenderTarget(Math.max(1, w >> 2), Math.max(1, h >> 2), supportsHalf);
+      this.bloomB = this._makeRenderTarget(Math.max(1, w >> 2), Math.max(1, h >> 2), supportsHalf);
+      this.bloomReady = true;
+    }
   }
 
-  _emitStatus(ms) {
+  _emitStatus() {
     this.onStatus({
-      count: this.treeParticles.particleCount,
-      ms,
+      count: this.sheepParticles.particleCount,
       mode: this.mode,
       theme: this.targetTheme.name,
-      fps: this.currentFps,
+      cameraMode: this.cameraMode,
     });
   }
 
@@ -331,17 +377,9 @@ export class Experience {
     const preset = QUALITY_PRESETS[qualityId] || QUALITY_PRESETS.medium;
     this.quality = preset.id;
     const scale = this.mobile ? preset.scaleMobile : preset.scaleDesktop;
-    const t0 = performance.now();
-    const count = this.treeParticles.rebuild(scale, preset.sizeBoost);
-    const ms = Math.round(performance.now() - t0);
+    this.sheepParticles.rebuild(scale, preset.sizeBoost);
     this._resize();
-    this.onStatus({
-      count,
-      ms,
-      mode: this.mode,
-      theme: this.targetTheme.name,
-      fps: this.currentFps,
-    });
+    this._emitStatus();
   }
 
   setTheme(themeId) {
@@ -349,18 +387,32 @@ export class Experience {
     this.themeId = themeId;
     this.targetTheme = THEMES[themeId];
     this.photoWall.setThemeAccent(this.targetTheme.accent);
+    this._syncBodyData();
+    this._emitStatus();
+  }
+
+  setCameraMode(mode) {
+    if (!CAMERA_MODE_IDS.includes(mode)) return;
+    this.cameraMode = mode;
+    this.manualOverride = mode === 'manual';
+    if (mode !== 'manual') {
+      this.autoRotate = true;
+    }
+    this._syncBodyData();
+    this.onCameraModeChange(mode);
     this._emitStatus();
   }
 
   setMode(mode) {
+    const normalized = mode === 'TREE' ? 'SHEEP' : mode;
     this.photoFireworks.stop();
     this.cancelCountdown();
-    if (mode !== 'FOCUS') {
+    if (normalized !== 'FOCUS') {
       this.focusedPhotoId = null;
       this.hoveredPhotoId = null;
       this.photoFocusFromPinch = false;
       this.photoReleaseAt = Infinity;
-      this.mode = mode === 'SCATTER' ? 'SCATTER' : 'TREE';
+      this.mode = normalized === 'SCATTER' ? 'SCATTER' : 'SHEEP';
       this.modeBeforeFocus = this.mode;
     } else {
       this.mode = 'FOCUS';
@@ -369,22 +421,24 @@ export class Experience {
       this._reticleVisible = false;
       this.onReticleUpdate({ visible: false });
     }
+    this._syncBodyData();
     this.onFocusChange(this.focusedPhotoId);
     this._emitStatus();
   }
 
   startCountdown() {
-    if (this.mode !== 'TREE') return;
-    this.treeParticles.prepareCountdown();
+    if (this.mode !== 'SHEEP') return;
+    this.sheepParticles.prepareCountdown();
     this.countdownElapsed = 0;
     this.countdownReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
   startPhotoFireworks() {
     const photos = this.photoWall.items.map((item) => item.dataUrl).filter(Boolean);
-    this.setMode('TREE');
+    this.setMode('SHEEP');
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     this.fireworkCountdown = this.photoFireworks.start(photos, reducedMotion, this.mobile);
+    this._syncBodyData();
     return this.fireworkCountdown;
   }
 
@@ -393,10 +447,10 @@ export class Experience {
     this.fireworkCountdown = false;
   }
 
-  _advanceCountdown(dt, treeReady) {
+  _advanceCountdown(dt, subjectReady) {
     if (!this.fireworkCountdown) return;
     if (this.countdownElapsed === null) {
-      if (treeReady) this.startCountdown();
+      if (subjectReady) this.startCountdown();
       return;
     }
     this.countdownElapsed += dt;
@@ -404,7 +458,7 @@ export class Experience {
     if (this.countdownElapsed >= end) this.cancelCountdown();
   }
 
-  _updateTree(dt, pixelScale) {
+  _updateSubject(dt, pixelScale) {
     const phase = this.countdownElapsed ?? -1;
     const restore = this.fireworkCountdown ? THREE.MathUtils.smoothstep(phase, 3, FIREWORK_COUNTDOWN_END) : 0;
     let countdown = Math.min(3, phase);
@@ -412,13 +466,19 @@ export class Experience {
       countdown = Math.min(3, Math.floor(countdown) + 0.75);
     }
     const ornamentScatter = Math.max(this.scatterFactor, clamp(countdown / 0.65, 0, 1) * (1 - restore));
-    this.treeParticles.update(dt, this.elapsed, pixelScale, this.scatterFactor, this.introProgress, countdown, restore);
+    this.sheepParticles.update(dt, this.elapsed, pixelScale, this.scatterFactor, this.introProgress, countdown, restore);
     this.ribbonMesh.update(this.elapsed, ornamentScatter, this.lerpState.ribbonColor, this.introProgress);
   }
 
   resolvePhotoAtNDC(ndcX, ndcY, padding = 0) {
-    const starDepth = this.treeParticles.starBodyDepthAtNDC(this.camera, ndcX, ndcY,
-      this.renderW, this.renderH, this.starPointLimit);
+    const starDepth = this.sheepParticles.starBodyDepthAtNDC(
+      this.camera,
+      ndcX,
+      ndcY,
+      this.renderW,
+      this.renderH,
+      this.starPointLimit
+    );
     return this.photoWall.pickAtScreenPoint(this.camera, ndcX, ndcY, this.canvas.clientHeight, padding, starDepth);
   }
 
@@ -427,8 +487,13 @@ export class Experience {
   }
 
   focusPhoto(photoId, fromPinch = false) {
-    if (!photoId || !this.photoWall.hasVisiblePhotos() ||
-      !this.photoWall.items.some((item) => item.id === photoId)) return false;
+    if (
+      !photoId ||
+      !this.photoWall.hasVisiblePhotos() ||
+      !this.photoWall.items.some((item) => item.id === photoId)
+    ) {
+      return false;
+    }
     this.photoFireworks.stop();
     if (this.mode !== 'FOCUS') {
       this.modeBeforeFocus = this.mode;
@@ -439,11 +504,11 @@ export class Experience {
     this.photoFocusFromPinch = fromPinch;
     this.photoReleaseAt = Infinity;
     this.mode = 'FOCUS';
-    // 立即刹住相机惯性，让聚焦照片稳稳停在镜头正前方
     this.targetYaw = this.yaw;
     this.targetPitch = this.pitch;
     this.targetDistance = this.distance;
     this.onReticleUpdate({ visible: false });
+    this._syncBodyData();
     this.onFocusChange(photoId);
     this._emitStatus();
     return true;
@@ -480,42 +545,53 @@ export class Experience {
 
   exitFocus(nextMode) {
     if (this.mode !== 'FOCUS' && !this.focusedPhotoId) return;
-    const target = nextMode || this.modeBeforeFocus || 'TREE';
+    const target = nextMode || this.modeBeforeFocus || 'SHEEP';
     this.focusedPhotoId = null;
     this.photoFocusFromPinch = false;
     this.photoReleaseAt = Infinity;
-    this.mode = target === 'SCATTER' ? 'SCATTER' : 'TREE';
+    this.mode = target === 'SCATTER' ? 'SCATTER' : 'SHEEP';
+    this._syncBodyData();
     this.onFocusChange(null);
     this._emitStatus();
   }
 
   setAutoRotate(v) {
     this.autoRotate = Boolean(v);
+    if (this.autoRotate) {
+      this.manualOverride = false;
+    }
   }
 
   resetView() {
     this.focusedPhotoId = null;
-    this.targetYaw = -Math.PI / 2;
-    this.targetPitch = 0.36;
-    this.targetDistance = this._defaultDistance();
-    this.setMode('TREE');
+    this.manualOverride = false;
+    this.cameraElapsed = 0;
+    const pose = sampleCameraChoreography(this.cameraMode, 0, { portrait: this._isPortraitPhone() });
+    this.targetYaw = pose.yaw;
+    this.targetPitch = pose.pitch;
+    this.targetDistance = pose.distance;
+    this.targetLookY = pose.targetY;
+    this.setMode('SHEEP');
   }
 
   replayIntro() {
     this.focusedPhotoId = null;
-    this.setMode('TREE');
+    this.manualOverride = false;
+    this.cameraElapsed = 0;
+    this.setMode('SHEEP');
     this.introElapsed = 0;
     this.introProgress = 0;
     this.introStarBurstDone = false;
     this.introUiRevealed = false;
     this.introCompleted = false;
-    const baseDist = this._defaultDistance();
-    this.yaw = -Math.PI * 0.85;
-    this.pitch = 0.20;
-    this.distance = baseDist * 1.22;
-    this.targetYaw = -Math.PI / 2;
-    this.targetPitch = 0.36;
-    this.targetDistance = baseDist;
+    const pose = sampleCameraChoreography(this.cameraMode, 0, { portrait: this._isPortraitPhone() });
+    this.yaw = pose.yaw - 0.55;
+    this.pitch = 0.12;
+    this.distance = pose.distance * 1.18;
+    this.targetYaw = pose.yaw;
+    this.targetPitch = pose.pitch;
+    this.targetDistance = pose.distance;
+    this.targetLookY = pose.targetY;
     this.onIntroStart();
   }
 
@@ -526,36 +602,34 @@ export class Experience {
 
   _setPointerNDC(clientX, clientY) {
     const [x, y] = canvasPoint(this.canvas, clientX, clientY);
-    this._ndc.x = x / Math.max(1, this.canvas.clientWidth) * 2 - 1;
-    this._ndc.y = 1 - y / Math.max(1, this.canvas.clientHeight) * 2;
+    this._ndc.x = (x / Math.max(1, this.canvas.clientWidth)) * 2 - 1;
+    this._ndc.y = 1 - (y / Math.max(1, this.canvas.clientHeight)) * 2;
   }
 
   triggerSparkAtNDC(ndcX, ndcY) {
     this._ndc.set(clamp(ndcX, -0.95, 0.95), clamp(ndcY, -0.95, 0.95));
     this._raycaster.setFromCamera(this._ndc, this.camera);
 
-    const centerY = this._isPortraitPhone() ? 5.15 : 4.35;
+    const centerY = this._isPortraitPhone() ? 4.4 : SHEEP_CENTER_Y;
     this._tmpVec.set(0, centerY, 0);
     this.camera.getWorldDirection(this._camDir);
     this._hitPlane.setFromNormalAndCoplanarPoint(this._camDir.negate(), this._tmpVec);
 
     if (this._raycaster.ray.intersectPlane(this._hitPlane, this._hitPoint)) {
       this._hitPoint.x = clamp(this._hitPoint.x, -8, 8);
-      this._hitPoint.y = clamp(this._hitPoint.y, 0.3, 10.6);
+      this._hitPoint.y = clamp(this._hitPoint.y, 0.4, 9.8);
       this._hitPoint.z = clamp(this._hitPoint.z, -8, 8);
     } else {
       this._hitPoint.copy(this._tmpVec);
     }
 
     this.sparkBurst.trigger(this._hitPoint, this.targetTheme.sparkColors);
-    this.treeParticles.triggerPulse(this._hitPoint);
+    this.sheepParticles.triggerPulse(this._hitPoint);
     this.onSpark(this._hitPoint);
   }
 
   applyHandInput(hand, dt) {
-    const showReticle = Boolean(
-      hand?.detected && this.mode === 'SCATTER' && this.photoWall.shouldRender()
-    );
+    const showReticle = Boolean(hand?.detected && this.mode === 'SCATTER' && this.photoWall.shouldRender());
 
     if (showReticle) {
       const aim = this._handAim;
@@ -572,7 +646,6 @@ export class Experience {
           aim.y += dy * step;
         }
       }
-      // 显示和命中共用同一准星坐标，捏合只读取已经显示的锁定结果。
       const previous = this.hoveredPhotoId;
       this.hoveredPhotoId = this.resolveHandPhotoAtNDC(aim.x * 2 - 1, 1 - aim.y * 2);
       if (this.hoveredPhotoId && !previous) {
@@ -603,7 +676,7 @@ export class Experience {
       return;
     }
     this._handDetected = true;
-    // 瞄准和捏合期间暂停手势带动的镜头旋转与缩放，并同步锚点避免松手跳变。
+    this.manualOverride = true;
     if (this.mode === 'FOCUS' || hand.pinching || (showReticle && (hand.aimFrozen || this.hoveredPhotoId))) {
       this._handSmoothX = hand.x;
       this._handSmoothY = hand.y;
@@ -624,9 +697,7 @@ export class Experience {
       const follow = 1 - Math.exp(-dt * 18);
 
       const diffX = hand.x - this._handSmoothX;
-      if (!this._handMovingX && Math.abs(diffX) > startDead) {
-        this._handMovingX = true;
-      }
+      if (!this._handMovingX && Math.abs(diffX) > startDead) this._handMovingX = true;
       if (this._handMovingX) {
         if (Math.abs(diffX) <= stopDead) {
           this._handSmoothX = hand.x;
@@ -639,9 +710,7 @@ export class Experience {
       }
 
       const diffY = hand.y - this._handSmoothY;
-      if (!this._handMovingY && Math.abs(diffY) > startDead) {
-        this._handMovingY = true;
-      }
+      if (!this._handMovingY && Math.abs(diffY) > startDead) this._handMovingY = true;
       if (this._handMovingY) {
         if (Math.abs(diffY) <= stopDead) {
           this._handSmoothY = hand.y;
@@ -649,113 +718,15 @@ export class Experience {
         } else {
           const stepY = clamp(diffY * follow, -0.25, 0.25);
           this._handSmoothY += stepY;
-          this.targetPitch = clamp(this.targetPitch + stepY * pitchGain, -0.08, 1.12);
+          this.targetPitch = clamp(this.targetPitch + stepY * pitchGain, -0.08, 1.05);
         }
       }
     }
     if (hand.zoomFactor !== null && hand.zoomFactor !== undefined && this.mode !== 'FOCUS') {
-      const desiredDist = 33.5 - hand.zoomFactor * (33.5 - 16.0);
+      const desiredDist = 30.0 - hand.zoomFactor * (30.0 - 13.5);
       const zoomDamp = 1 - Math.exp(-dt * 4.5);
-      this.targetDistance = clamp(
-        this.targetDistance + (desiredDist - this.targetDistance) * zoomDamp,
-        12,
-        36
-      );
+      this.targetDistance = clamp(this.targetDistance + (desiredDist - this.targetDistance) * zoomDamp, 11.5, 32);
     }
-  }
-
-  captureTreePosterFrame() {
-    const prevYaw = this.yaw;
-    const prevPitch = this.pitch;
-    const prevDist = this.distance;
-    const prevScatter = this.scatterFactor;
-    const prevIntro = this.introProgress;
-    const prevPhotoVisible = this.photoWall.visible;
-    const prevAnyOpacity = this.photoWall.anyOpacityVisible;
-    const prevGroupVisible = this.photoWall.group.visible;
-    const pixelScale = (this.renderH * 0.5) / Math.tan((47 * Math.PI) / 360);
-
-    try {
-      this.yaw = -Math.PI / 2;
-      this.pitch = 0.22;
-      this.distance = 25.5;
-      this.scatterFactor = 0;
-      this.introProgress = 1;
-      this.photoWall.setVisible(false);
-      this.treeParticles.update(0, this.elapsed, pixelScale, 0, 1);
-      this.ribbonMesh.update(this.elapsed, 0, this.lerpState.ribbonColor, 1);
-      this._updateCamera(false);
-      this._renderFrame(false);
-
-      const glCanvas = this.renderer.domElement;
-      const pic = document.createElement('canvas');
-      pic.width = glCanvas.width;
-      pic.height = glCanvas.height;
-      const ctx = pic.getContext('2d');
-      if (!ctx) throw new Error('无法创建海报画布');
-      ctx.drawImage(glCanvas, 0, 0);
-      return pic;
-    } finally {
-      this.yaw = prevYaw;
-      this.pitch = prevPitch;
-      this.distance = prevDist;
-      this.scatterFactor = prevScatter;
-      this.introProgress = prevIntro;
-      this.photoWall.visible = prevPhotoVisible;
-      this.photoWall.anyOpacityVisible = prevAnyOpacity;
-      this.photoWall.group.visible = prevGroupVisible;
-      this._updateTree(0, pixelScale);
-      this._updateCamera();
-      this._renderFrame();
-    }
-  }
-
-  captureScreenshot(greetingText, greetingStyle) {
-    this._updateCamera();
-    this._renderFrame();
-
-    const glCanvas = this.renderer.domElement;
-    const pic = document.createElement('canvas');
-    pic.width = glCanvas.width;
-    pic.height = glCanvas.height;
-    const ctx = pic.getContext('2d');
-    if (!ctx) throw new Error('无法创建图片绘图环境');
-
-    ctx.drawImage(glCanvas, 0, 0);
-
-    if (greetingText && greetingStyle) {
-      const sx = pic.width / Math.max(1, this.canvas.clientWidth);
-      const sy = pic.height / Math.max(1, this.canvas.clientHeight);
-      const rect = greetingStyle.rect;
-      const rotated = isLandscapeRotated();
-      const [left, top] = canvasPoint(this.canvas, rotated ? rect.right : rect.left, rect.top);
-      const textHeight = rotated ? rect.width : rect.height;
-      const fontPx = Math.max(16, parseFloat(greetingStyle.fontSize) * sx);
-
-      ctx.save();
-      ctx.font = `italic ${fontPx}px ${greetingStyle.fontFamily}`;
-      ctx.fillStyle = greetingStyle.color;
-      ctx.shadowColor = greetingStyle.glowColor;
-      ctx.shadowBlur = 14 * sx;
-      ctx.textBaseline = 'alphabetic';
-
-      const textX = greetingStyle.centered ? pic.width / 2 : left * sx;
-      ctx.textAlign = greetingStyle.centered ? 'center' : 'left';
-      ctx.fillText(greetingText, textX, (top + textHeight * 0.80) * sy);
-      ctx.restore();
-    }
-
-    pic.toBlob((blob) => {
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Christmas-Tree-${this.themeId}.png`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
-    }, 'image/png');
   }
 
   _lerpTheme(dt) {
@@ -774,7 +745,7 @@ export class Experience {
     this.lerpState.floorHaze.lerp(tmp.set(...t.floorHaze), k);
     this.lerpState.ribbonColor.lerp(tmp.set(...t.ribbonColor), k);
 
-    this.treeParticles.setLerpedTheme(
+    this.sheepParticles.setLerpedTheme(
       this.lerpState.palette,
       this.lerpState.starBody,
       this.lerpState.starCore,
@@ -787,22 +758,19 @@ export class Experience {
     cu.u_floorHaze.value.copy(this.lerpState.floorHaze);
   }
 
-  _updateCamera(frameTree = true) {
+  _updateCamera(frameSubject = true) {
     const cp = Math.cos(this.pitch);
     const sp = Math.sin(this.pitch);
     const cy = Math.cos(this.yaw);
     const sy = Math.sin(this.yaw);
 
-    const targetY = this._isPortraitPhone() ? 5.15 : 4.25;
-    const wide = frameTree && !this.mobile && window.innerWidth > 820
-      ? clamp((this.camera.aspect - 1.1) / 0.45, 0, 1)
-      : 0;
-    const distance = this.distance / (1 + 0.12 * wide * (1 - this.scatterFactor));
-    this.camera.position.set(
-      distance * cp * cy,
-      targetY + distance * sp,
-      distance * cp * sy
-    );
+    const targetY = this.lookTargetY;
+    const wide =
+      frameSubject && !this.mobile && window.innerWidth > 820
+        ? clamp((this.camera.aspect - 1.1) / 0.45, 0, 1)
+        : 0;
+    const distance = this.distance / (1 + 0.08 * wide * (1 - this.scatterFactor));
+    this.camera.position.set(distance * cp * cy, targetY + distance * sp, distance * cp * sy);
     this.camera.lookAt(0, targetY, 0);
   }
 
@@ -818,8 +786,10 @@ export class Experience {
     const cssH = Math.max(1, this.canvas.clientHeight || window.innerHeight);
 
     const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
-    let dpr = Math.min(window.devicePixelRatio || 1, this.mobile ? Math.min(1.2, preset.maxDpr) : preset.maxDpr);
-    let maxDim = this.mobile ? 960 : preset.maxDim;
+    let dpr = this.isSoftwareGl
+      ? 1
+      : Math.min(window.devicePixelRatio || 1, this.mobile ? Math.min(1.2, preset.maxDpr) : preset.maxDpr);
+    let maxDim = this.isSoftwareGl ? 1280 : this.mobile ? 960 : preset.maxDim;
     if (this.gesturePerformanceMode) {
       dpr = Math.min(dpr, this.mobile ? 0.95 : 1.15);
       maxDim = Math.min(maxDim, this.mobile ? 760 : 1280);
@@ -851,47 +821,41 @@ export class Experience {
   }
 
   _renderFrame(drawPhotoFireworks = true) {
-    const hideTree = drawPhotoFireworks && this.photoFireworks.hasPhotos && !this.fireworkCountdown;
-    this.treeParticles.setTreeVisible(!hideTree);
-    this.ribbonMesh.mesh.visible = !hideTree;
+    const hideSubject = drawPhotoFireworks && this.photoFireworks.hasPhotos && !this.fireworkCountdown;
+    this.sheepParticles.setSubjectVisible(!hideSubject);
+    this.ribbonMesh.mesh.visible = !hideSubject;
 
-    // 1. 场景主渲染 -> mainTarget
     this.renderer.setRenderTarget(this.mainTarget);
     this.renderer.setClearColor(0x000000, 1);
     this.renderer.clear(true, false, false);
     this.renderer.render(this.scene, this.camera);
 
     if (this.bloomReady) {
-      // 2. 高亮提取 -> bloomA (1/4 分辨率)
       this.extractMat.uniforms.u_scene.value = this.mainTarget.texture;
       this.quadMesh.material = this.extractMat;
       this.renderer.setRenderTarget(this.bloomA);
       this.renderer.clear(true, false, false);
       this.renderer.render(this.postScene, this.postCamera);
 
-      // 3. 水平 5-tap 高斯模糊 -> bloomB
       this.blurMat.uniforms.u_tex.value = this.bloomA.texture;
       this.blurMat.uniforms.u_step.value.set(1.0 / this.bloomA.width, 0);
       this.quadMesh.material = this.blurMat;
       this.renderer.setRenderTarget(this.bloomB);
       this.renderer.render(this.postScene, this.postCamera);
 
-      // 4. 垂直 5-tap 高斯模糊 -> bloomA
       this.blurMat.uniforms.u_tex.value = this.bloomB.texture;
       this.blurMat.uniforms.u_step.value.set(0, 1.0 / this.bloomB.height);
       this.renderer.setRenderTarget(this.bloomA);
       this.renderer.render(this.postScene, this.postCamera);
     }
 
-    // 5. 最终合成色调映射与宇宙薄雾 -> 屏幕
     this.compositeMat.uniforms.u_scene.value = this.mainTarget.texture;
     this.compositeMat.uniforms.u_bloom.value = this.bloomReady ? this.bloomA.texture : this.mainTarget.texture;
     this.quadMesh.material = this.compositeMat;
     this.renderer.setRenderTarget(null);
     this.renderer.render(this.postScene, this.postCamera);
 
-    // 6. 独立渲染 3D 照片挂件（绕过 Bloom 与色调映射，树形态下完全跳过零开销）
-    if (!hideTree && this.photoWall.shouldRender()) {
+    if (!hideSubject && this.photoWall.shouldRender()) {
       this.renderer.clearDepth();
       this.renderer.render(this.photoScene, this.camera);
     }
@@ -912,7 +876,7 @@ export class Experience {
     this._onContextLost = (e) => {
       e.preventDefault();
       this.active = false;
-      this.onError('图形上下文丢失，请刷新页面重新加载星河。');
+      this.onError('图形上下文已断开，请刷新页面重新点亮星河金羊。');
     };
     this.canvas.addEventListener('webglcontextlost', this._onContextLost);
 
@@ -941,19 +905,23 @@ export class Experience {
 
       if (this.pointerDownMeta) {
         const distFromDown = Math.hypot(e.clientX - this.pointerDownMeta.x, e.clientY - this.pointerDownMeta.y);
-        if (distFromDown > 7) this.pointerDownMeta.moved = true;
+        if (distFromDown > 7) {
+          this.pointerDownMeta.moved = true;
+          this.manualOverride = true;
+        }
       }
 
       if (this.dragging.size === 1) {
         const yawDir = e.pointerType === 'touch' || this.mobile ? 1 : -1;
         const rotated = isLandscapeRotated();
         this.targetYaw += (rotated ? dy : dx) * 0.0065 * yawDir;
-        this.targetPitch = clamp(this.targetPitch + (rotated ? -dx : dy) * 0.0048, -0.08, 1.12);
+        this.targetPitch = clamp(this.targetPitch + (rotated ? -dx : dy) * 0.0048, -0.08, 1.05);
       } else if (this.dragging.size === 2) {
+        this.manualOverride = true;
         const pts = [...this.dragging.values()];
         const d = Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]);
         if (this.lastPinchDist) {
-          this.targetDistance = clamp(this.targetDistance + (this.lastPinchDist - d) * 0.045, 12, 36);
+          this.targetDistance = clamp(this.targetDistance + (this.lastPinchDist - d) * 0.045, 11.5, 32);
         }
         this.lastPinchDist = d;
       }
@@ -989,7 +957,8 @@ export class Experience {
 
     this._onWheel = (e) => {
       e.preventDefault();
-      this.targetDistance = clamp(this.targetDistance + e.deltaY * 0.013, 12, 36);
+      this.manualOverride = true;
+      this.targetDistance = clamp(this.targetDistance + e.deltaY * 0.013, 11.5, 32);
     };
 
     this.canvas.addEventListener('pointerdown', this._onPointerDown);
@@ -1000,17 +969,40 @@ export class Experience {
     this.canvas.addEventListener('wheel', this._onWheel, { passive: false });
   }
 
+  _afterDraw(cb) {
+    const gl = this.renderer.getContext();
+    if (typeof gl.fenceSync === 'function') {
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (!this.active) {
+          gl.deleteSync(sync);
+          return;
+        }
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          this.timerId = window.setTimeout(poll, 6);
+        } else {
+          gl.deleteSync(sync);
+          this.timerId = window.setTimeout(cb, 80);
+        }
+      };
+      this.timerId = window.setTimeout(poll, 6);
+    } else {
+      this.timerId = window.setTimeout(cb, 85);
+    }
+  }
+
   _startLoop() {
-    const tick = (now) => {
+    const tick = (now = performance.now()) => {
       if (!this.active) return;
-      this.rafId = requestAnimationFrame(tick);
 
       const dt = this.lastTs ? Math.min((now - this.lastTs) / 1000, 0.08) : 0.016;
       this.lastTs = now;
       this.elapsed += dt;
       if (this.elapsed >= this.photoReleaseAt) this.exitFocus();
 
-      // 开场生长动画推进
+      // 开场金羊凝聚动画
       if (this.introProgress < 1) {
         this.introElapsed += dt;
         this.introProgress = Math.min(1, this.introElapsed / this.introDuration);
@@ -1018,7 +1010,7 @@ export class Experience {
         if (!this.introStarBurstDone && this.introProgress >= 0.74) {
           this.introStarBurstDone = true;
           this.sparkBurst.trigger(this._crownVec, this.targetTheme.sparkColors);
-          this.treeParticles.triggerPulse(this._crownVec);
+          this.sheepParticles.triggerPulse(this._crownVec);
         }
         if (!this.introUiRevealed && this.introProgress >= 0.72) {
           this.introUiRevealed = true;
@@ -1030,32 +1022,44 @@ export class Experience {
         }
       }
 
+      // 自动电影运镜 vs 手动交互
       if (!this.dragging.size && !this._handDetected && this.autoRotate && this.mode !== 'FOCUS' && !this.hoveredPhotoId) {
-        const rotSpeed = this.mode === 'SCATTER' ? 0.045 : 0.08;
-        this.targetYaw += dt * rotSpeed;
+        if (!this.manualOverride && this.cameraMode !== 'manual' && this.mode === 'SHEEP') {
+          this.cameraElapsed += dt;
+          const pose = sampleCameraChoreography(this.cameraMode, this.cameraElapsed, {
+            portrait: this._isPortraitPhone(),
+          });
+          this.targetYaw = pose.yaw;
+          this.targetPitch = pose.pitch;
+          this.targetDistance = pose.distance;
+          this.targetLookY = pose.targetY;
+        } else {
+          const rotSpeed = this.mode === 'SCATTER' ? 0.045 : 0.075;
+          this.targetYaw += dt * rotSpeed;
+          this.targetLookY = this._isPortraitPhone() ? 4.45 : SHEEP_CENTER_Y;
+        }
       }
 
-      const camDamp = 1 - Math.exp(-dt * (this.introProgress < 0.9 ? 3.2 : 11.0));
+      const camDamp = 1 - Math.exp(-dt * (this.introProgress < 0.9 ? 3.2 : 6.8));
       this.yaw += (this.targetYaw - this.yaw) * camDamp;
       this.pitch += (this.targetPitch - this.pitch) * camDamp;
       this.distance += (this.targetDistance - this.distance) * camDamp;
+      this.lookTargetY += (this.targetLookY - this.lookTargetY) * camDamp;
 
       const targetScatter =
-        this.mode === 'SCATTER' || (this.mode === 'FOCUS' && this.modeBeforeFocus === 'SCATTER')
-          ? 1.0
-          : 0.0;
+        this.mode === 'SCATTER' || (this.mode === 'FOCUS' && this.modeBeforeFocus === 'SCATTER') ? 1.0 : 0.0;
       this.scatterFactor += (targetScatter - this.scatterFactor) * (1 - Math.exp(-dt * 3.4));
-      const treeReady = this.introCompleted && this.scatterFactor < 0.03;
-      this._advanceCountdown(dt, treeReady);
-      const showReady = treeReady && !this.fireworkCountdown;
+      const subjectReady = this.introCompleted && this.scatterFactor < 0.03;
+      this._advanceCountdown(dt, subjectReady);
+      const showReady = subjectReady && !this.fireworkCountdown;
       this.photoFireworks.update(dt, showReady, this.renderW, this.renderH, this.targetTheme.accent);
 
       this._lerpTheme(dt);
       this._updateCamera();
 
-      const pixelScale = (this.renderH * 0.5) / Math.tan((47 * Math.PI) / 360);
+      const pixelScale = (this.renderH * 0.5) / Math.tan((46 * Math.PI) / 360);
       this.compositeMat.uniforms.u_time.value = this.elapsed;
-      this._updateTree(dt, pixelScale);
+      this._updateSubject(dt, pixelScale);
       this.sparkBurst.update(dt, pixelScale);
       for (const star of this.shootingStars) {
         star.update(dt, this.camera, this.introProgress, this.lerpState.ribbonColor);
@@ -1076,22 +1080,24 @@ export class Experience {
         this.onFirstFrame();
       }
 
-      // 每 500ms 刷新一次 FPS
-      this.fpsFrames++;
-      const fpsElapsed = now - this.fpsWindowStart;
-      if (fpsElapsed >= 500) {
-        this.currentFps = Math.round((this.fpsFrames * 1000) / fpsElapsed);
-        this.fpsFrames = 0;
-        this.fpsWindowStart = now;
-        this._emitStatus();
+      if (this.isSoftwareGl) {
+        this._afterDraw(() => tick(performance.now()));
+      } else {
+        this.rafId = requestAnimationFrame(tick);
       }
     };
-    this.rafId = requestAnimationFrame(tick);
+
+    if (this.isSoftwareGl) {
+      this.rafId = requestAnimationFrame(tick);
+    } else {
+      this.rafId = requestAnimationFrame(tick);
+    }
   }
 
   dispose() {
     this.active = false;
     cancelAnimationFrame(this.rafId);
+    clearTimeout(this.timerId);
     window.removeEventListener('resize', this._onResize);
     document.removeEventListener('visibilitychange', this._onVisibility);
     this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
@@ -1108,7 +1114,7 @@ export class Experience {
     this.blurMat.dispose();
     this.compositeMat.dispose();
     this.quadMesh.geometry.dispose();
-    this.treeParticles.dispose();
+    this.sheepParticles.dispose();
     this.ribbonMesh.dispose();
     this.sparkBurst.dispose();
     for (const star of this.shootingStars) star.dispose();
